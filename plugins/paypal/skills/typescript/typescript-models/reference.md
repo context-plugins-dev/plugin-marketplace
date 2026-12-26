@@ -1,56 +1,126 @@
 # Models reference (APIMatic TypeScript)
 
-## Date/time
+Lookup tables beside **typescript-models**, which carries the rules. Model modules build their
+schemas from the `s` namespace (`src/core/validation/`, the same in every APIMatic TypeScript SDK):
+`zod/v4-mini`'s `string`, `number`, `boolean`, `array`, `record`, `union`, `nullable`, `optional`,
+`literal`, `unknown`, plus the SDK's `object`, `enumOf`, `discriminatedUnion`, `of`, `lazy`,
+`optionalNullable`, `defaulted`, `dateTime`, `rfc1123DateTime`, `unixSecondsDateTime`, `dateOnly` and
+`bytes`.
+Confirm concrete type and field names in `src/models/`.
 
-Date/time values are ISO-8601 / RFC-3339 strings (`"2024-06-17T15:30:45Z"`) — work with them as strings and let the SDK handle the wire format. To parse or format in your own code, use `new Date(value)`, `Date.toISOString()`, or a date library such as `date-fns` or `dayjs`.
+## Spec kind to TypeScript type
 
-## String-enum shape
+| API definition kind | Model type | Schema entry |
+| --- | --- | --- |
+| string, password, uuid, regex-constrained | `string` | `s.string()` |
+| email, uri, ip, hostname, json-pointer | `string` | `s.string()` — the format is a value check, see *Deriving a changed copy* |
+| `time` | `string` | `s.string()` |
+| `date` | `string` | `s.dateOnly()` |
+| `date-time` (ISO 8601 / RFC 1123 / unix) | `Date` | `s.dateTime()` / `s.rfc1123DateTime()` / `s.unixSecondsDateTime()` |
+| int32, int64 | `number` | `s.int()` |
+| float, double, big-decimal | `number` | `s.float64()` |
+| boolean | `boolean` | `s.boolean()` |
+| binary, file — as a declared <em>field</em> | `Uint8Array` | `s.bytes()` (base64) |
+| a pinned value | that literal type | `s.literal(value)` |
+| free-form object | `Record<string, unknown>` | `s.record(s.string(), s.unknown())` |
+| array of `T` | `T[]` | `s.array(...)` |
+| map of `T` | `Record<string, T>` | `s.record(s.string(), ...)` |
+| model / enum reference | the referenced type | `s.lazy(...)`, or the bare schema const |
+| unconstrained / no schema | `unknown` | `s.unknown()` — rejects nothing |
 
-```typescript
-export const {EnumType} = {
-  FirstValue:  'first_value',
-  SecondValue: 'second_value',
-} as const;
+Nullability folds onto whatever the row produced: `T | null` with `s.nullable(...)`. It is never
+folded onto `unknown`, which already admits `null`.
 
-export type {EnumType} = typeof {EnumType}[keyof typeof {EnumType}];
+A value constraint the spec declares on a row — a length, a pattern, a checked format, a numeric
+bound — never changes the type; where it is enforced is stated under *Deriving a changed copy*.
+
+## Field declaration cheat sheet
+
+| Declared | Schema entry | Building it |
+| --- | --- | --- |
+| `f: T` | the entry itself | always provide |
+| `f?: T` | `s.optional(...)` | **omit the key** (not `f: undefined`) |
+| `f?: T` | `s.defaulted(...)` | omitting it sends its default; set the value you mean |
+| `f: T \| null` | `s.nullable(...)` | provide `null` to send JSON `null` |
+| `f?: T \| null` | `s.optionalNullable(...)` | omit, or provide `null` |
+
+## Deriving a changed copy
+
+```ts
+const updated = { ...model, {field}: "..." };
 ```
 
-Usage:
+Nothing validates a spread — the shape is checked when you pass the value to an operation or call
+`encode` yourself, and that is where a wrong type surfaces. A value constraint the spec declares
+(`minLength`, `pattern`, `minimum`, a checked `format`, …) is **not** checked by an operation;
+`{model}Schema` checks it — `validate(value)` reports it, `encode` and `decode` throw on it. The copy
+is **shallow**: nested models and arrays are shared with the original, so mutating one mutates both.
+Undeclared keys the source carried are copied along, which is what keeps a read-modify-write
+round-trip from dropping server-side state the SDK does not model.
 
-```typescript
-import { {EnumType} } from 'paypal-server-sdklib';
+## Schema surface
 
-const v: {EnumType} = {EnumType}.FirstValue;    // known constant
-const u: {EnumType} = 'new_value' as {EnumType}; // unknown-tolerant cast
-const raw: string = {EnumType}.FirstValue;       // string assignment works directly
+```ts
+type Schema<T, W = Encoded<T>> = {
+  readonly decode: (value: unknown) => T;  // wire shape  -> model
+  encode(value: T): W;                     // model shape -> wire
+  validate(value: T): ValidationResult;    // encode's rules, no conversion, no throw
+};
+
+type ValidationResult = { success: true } | { success: false; message: string };
+
+type EnumSchema<T> = Schema<T, T> & { readonly values: readonly T[] };
 ```
 
-## Numeric-enum shape
+`Schema`, `EnumSchema`, `Encoded` and `ValidationResult` are re-exported from the package root as
+types.
 
-Same pattern over `number`:
+`validate` runs the same rules `encode` runs and reports instead of throwing: `message` lists every
+failing field with its reason (`code: expected regex format; attributes: must have at most 10
+properties`), the same list a `SchemaError` from `encode` carries after its leading sentence. On a
+model whose spec declares value constraints, `{model}Schema` enforces them and `validate` is how you
+check a value before sending it; the operations encode and decode through a structural twin,
+`{model}InternalSchema`, exported from the model's module but not from the package root, so a
+constraint is never applied on the way out or on the way in. On every other model `validate` checks
+shape alone.
 
-```typescript
-export const {EnumType} = {
-  Off: 0,
-  On:  1,
-} as const;
+`Encoded<T>` — the wire projection:
 
-export type {EnumType} = typeof {EnumType}[keyof typeof {EnumType}];
+| `T` | `Encoded<T>` |
+| --- | --- |
+| `Date` | `string \| number` |
+| `Uint8Array` | `string` (base64) |
+| `E[]` | `Encoded<E>[]` |
+| object | each property projected |
+| anything else | itself |
 
-request.{enumProp} = {EnumType}.On;
-const n: number = {EnumType}.On;   // number assignment works directly
-```
+A `SchemaError` message is prefixed `Wire value could not be decoded.` or `Type could not be encoded
+for the wire.`, followed by `path: expected X` per issue — `X` the type, format or set of values the
+schema expected; neither the value nor its type is named (`<root>` where there is no path). `.cause`
+is the underlying zod error with the structured issue list.
 
-## Union types — finding the exact members
+## Enums
 
-For a discriminated union type, open its file under `src/models/`. Each variant `{V}` typically produces:
+An `if`/`else if` chain over the members with no final `else` silently does nothing for a value newer
+than the SDK. `type Known = (typeof {Enum})[keyof typeof {Enum}]` is the closed set at type level.
 
-- a factory `static from{V}(value: {V}): {Union}`, and
-- a type guard `function is{V}(value: {Union}): value is {V}`.
+## Dates
 
-Unions are immutable value objects — there are no setters and no way to mutate one after construction.
+- `s.dateTime()` requires an offset on decode; encodes via `toISOString()`.
+- `s.rfc1123DateTime()` is strict IMF-fixdate (two-digit day, `GMT`); encodes via `toUTCString()`.
+- `s.unixSecondsDateTime()` also decodes a numeric string; encodes floored to whole seconds.
+- `s.dateOnly()` checks the `YYYY-MM-DD` shape. `s.bytes()` rejects non-base64 input on decode.
 
-## Notes
+Failures to expect:
 
-- Optional model properties typed as `T | undefined` are omitted from the serialized JSON when `undefined` — distinct from sending an explicit `null`.
-- A model captures unknown response fields only when it has an index signature; where it has none, unknown fields are dropped on deserialization.
+- `"2024-06-17"` or `"2024-06-17T15:30:00"` into an `s.dateTime()` field → `SchemaError` (no offset).
+- `"Mon, 7 Jun 2024 15:30:00 GMT"` into `s.rfc1123DateTime()` → `SchemaError` (day must be two
+  digits).
+- Epoch **milliseconds** into `s.unixSecondsDateTime()` → no error; it decodes to a date ~50,000
+  years out. Divide by 1000, or pass a `Date`.
+
+## Recursive and self-referential models
+
+A self-referential model (a tree node, a nested comment) needs no special handling: generated schemas
+wrap a nested reference in `s.lazy(() => otherSchema)`.
+
